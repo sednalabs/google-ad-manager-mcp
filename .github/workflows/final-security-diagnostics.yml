@@ -1,0 +1,71 @@
+name: Exact scanner and Quinn advisory diagnostics
+
+on:
+  push:
+    branches:
+      - dot/gam-final-security-diagnostics
+
+permissions:
+  contents: read
+
+jobs:
+  diagnose:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout exact source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Run exact maintained DevSkim scanner
+        uses: microsoft/DevSkim-Action@4b5047945a44163b94642a1cecc0d93a3f428cc6
+      - name: Report bounded changed-path SARIF locations
+        run: |
+          python3 - <<'PY'
+          import json,pathlib
+          data=json.loads(pathlib.Path("devskim-results.sarif").read_text())
+          paths={"Cargo.toml","Cargo.lock","src/change_history.rs","src/tools.rs","tests/gcp_auth_grant_parity.rs",".github/workflows/rust-baseline.yml"}
+          for run in data["runs"]:
+              rules={r["id"]:r for r in run["tool"]["driver"].get("rules",[])}
+              rows=[]
+              for result in run.get("results",[]):
+                  for loc in result.get("locations",[]):
+                      p=loc.get("physicalLocation",{})
+                      uri=p.get("artifactLocation",{}).get("uri","")
+                      matches=[path for path in paths if uri==path or uri.endswith("/"+path)]
+                      if not matches:
+                          continue
+                      rule=result.get("ruleId","")
+                      rows.append((matches[0],p.get("region",{}).get("startLine"),rule,result.get("level"),rules.get(rule,{}).get("name")))
+              print(json.dumps(sorted(rows,key=lambda row:(row[0],row[1] or 0,row[2])),ensure_ascii=True))
+          PY
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
+      - name: Resolve exact Quinn RustSec patches only
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo '8f21f699a4dffe0f6a5908b189f25187e709ae2e89b4f340458add601aa19eca  Cargo.lock' | sha256sum -c
+          cp Cargo.lock "$RUNNER_TEMP/original.lock"
+          cargo update -p quinn-proto --precise 0.11.19
+          cargo update -p quinn-udp --precise 0.5.16
+          python3 - <<'PY'
+          import pathlib,tomllib,os
+          old=tomllib.loads((pathlib.Path(os.environ["RUNNER_TEMP"])/"original.lock").read_text())
+          new=tomllib.loads(pathlib.Path("Cargo.lock").read_text())
+          def idx(doc):
+              return {(p["name"],p["version"],p.get("source","")):p for p in doc["package"]}
+          oi,ni=idx(old),idx(new)
+          removed=set(oi)-set(ni);added=set(ni)-set(oi)
+          print("REMOVED",sorted(removed))
+          print("ADDED",sorted(added))
+          print("COMMON_CHANGED", sorted(k for k in set(oi)&set(ni) if oi[k]!=ni[k]))
+          assert {(k[0],k[1]) for k in removed}=={("quinn-proto","0.11.18"),("quinn-udp","0.5.14")}
+          assert {(k[0],k[1]) for k in added}=={("quinn-proto","0.11.19"),("quinn-udp","0.5.16")}
+          for k in set(oi)&set(ni):
+              assert {a:b for a,b in oi[k].items() if a!="dependencies"}=={a:b for a,b in ni[k].items() if a!="dependencies"}
+          PY
+          sha256sum Cargo.lock
+          git diff -- Cargo.lock
+          cargo metadata --locked --format-version 1 > /dev/null
