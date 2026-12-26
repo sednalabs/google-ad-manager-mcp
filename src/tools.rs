@@ -976,8 +976,8 @@ impl AdManagerServer {
             json!({
                 "network_code": network_code,
                 "requested_window": {
-                    "start_utc": window.start_utc.to_rfc3339(),
-                    "end_utc": window.end_utc.to_rfc3339(),
+                    "start_utc": window.response_start_utc(),
+                    "end_utc": window.response_end_utc(),
                     "max_events": window.max_events,
                     "entity_id": window.entity_id,
                     "entity_types": window.entity_types,
@@ -9556,8 +9556,8 @@ mod tests {
             let result = server_under_test
                 .gam_change_history(Parameters(ChangeHistoryArgs {
                     network_code: "1234567".into(),
-                    start_time: "2026-10-01T00:00:00Z".into(),
-                    end_time: "2026-10-02T00:00:00Z".into(),
+                    start_time: "2026-10-01T11:00:00+11:00".into(),
+                    end_time: "2026-10-02T11:00:00+11:00".into(),
                     entity_id: None,
                     entity_types: vec!["LINE_ITEM".into()],
                     max_events: Some(max_events),
@@ -9568,6 +9568,14 @@ mod tests {
                 .structured_content
                 .expect("structured history response");
             assert_eq!(response["ok"], true);
+            assert_eq!(
+                response["data"]["requested_window"]["start_utc"],
+                "2026-10-01T00:00:00+00:00"
+            );
+            assert_eq!(
+                response["data"]["requested_window"]["end_utc"],
+                "2026-10-02T00:00:00+00:00"
+            );
             assert_eq!(
                 response["data"]["coverage"]["returned_events"],
                 expected_count
