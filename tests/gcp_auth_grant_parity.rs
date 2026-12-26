@@ -16,6 +16,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 fn new_fixture_root() -> tempfile::TempDir {
     tempfile::Builder::new()
         .prefix("gam-grant-fixture-")
+        .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in("/tmp")
         .expect("private synthetic fixture directory")
 }
