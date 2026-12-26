@@ -174,7 +174,15 @@ async fn explicit_adc_fixture_child() {
     assert!(fs::symlink_metadata(&path).unwrap().file_type().is_file());
     let value: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     let uri = reqwest::Url::parse(value["token_uri"].as_str().unwrap()).unwrap();
-    assert_eq!(uri.host_str(), Some("127.0.0.1"));
+    assert_eq!(
+        uri.host_str()
+            .and_then(|host| host.parse::<Ipv4Addr>().ok()),
+        Some(Ipv4Addr::LOCALHOST)
+    );
+    assert_eq!(uri.scheme(), "http");
+    assert!(uri.port().is_some());
+    assert!(uri.username().is_empty() && uri.password().is_none());
+    assert!(uri.query().is_none() && uri.fragment().is_none());
     assert_eq!(uri.path(), "/token");
     assert_eq!(value["project_id"], "fixture-project");
     // Explicit selected fake file is present and valid; provider cannot fall back to host ADC.
@@ -203,7 +211,13 @@ async fn service_account_grant_expiry_scope_and_identity_parity() {
 
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     listener.set_nonblocking(true).unwrap();
-    let endpoint = format!("http://{}/token", listener.local_addr().unwrap());
+    let endpoint = http::Uri::builder()
+        .scheme(http::uri::Scheme::HTTP)
+        .authority(listener.local_addr().unwrap().to_string())
+        .path_and_query("/token")
+        .build()
+        .unwrap()
+        .to_string();
     let creds = json!({"project_id":"fixture-project", "client_email":"fixture@example.invalid", "private_key": key, "token_uri":endpoint}).to_string();
     let scratch = Scratch::new();
     let path = scratch.0.join("fixture.json");
