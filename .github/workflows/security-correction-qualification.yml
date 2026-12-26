@@ -1,0 +1,97 @@
+name: Exact source security correction qualification
+
+on:
+  push:
+    branches:
+      - dot/gam-security-correction-qualification
+
+permissions:
+  contents: read
+
+jobs:
+  qualify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout exact source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
+        with:
+          components: rustfmt
+      - name: Cache cargo artifacts
+        uses: swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16
+        with:
+          shared-key: rust-baseline-${{ runner.os }}-workspace
+          workspaces: |
+            . -> target
+          cache-on-failure: "true"
+          cache-all-crates: "true"
+          cache-workspace-crates: "true"
+      - name: Resolve only existing typed test dependency
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo '5e893f9a70f5f540b4accba2ba4703673961672e6e92b6457448299466bfba52  Cargo.lock' | sha256sum -c
+          cp Cargo.lock "$RUNNER_TEMP/original.lock"
+          cargo metadata --format-version 1 > "$RUNNER_TEMP/resolved.json"
+          python3 - <<'PY'
+          import pathlib,tomllib,os,json
+          old=tomllib.loads((pathlib.Path(os.environ["RUNNER_TEMP"])/"original.lock").read_text())
+          new=tomllib.loads(pathlib.Path("Cargo.lock").read_text())
+          def idx(doc):
+              return {(p["name"],p["version"],p.get("source","")):p for p in doc["package"]}
+          oi,ni=idx(old),idx(new)
+          assert set(oi)==set(ni), "Unexpected graph identity drift"
+          changed={k for k in oi if oi[k]!=ni[k]}
+          assert changed=={("google-ad-manager-mcp","0.1.1","")}, changed
+          for k in changed:
+              assert {a:b for a,b in oi[k].items() if a!="dependencies"}=={a:b for a,b in ni[k].items() if a!="dependencies"}
+              assert set(ni[k]["dependencies"])==set(oi[k]["dependencies"])|{"http"}
+          assert not [p for p in new["package"] if p["name"]=="chrono" or p["name"]=="arrow" or p["name"].startswith("arrow-")]
+          for name,version in {"quinn-proto":"0.11.19","quinn-udp":"0.5.16","http":"1.4.2"}.items():
+              assert [p["version"] for p in new["package"] if p["name"]==name]==[version],name
+          data=json.loads((pathlib.Path(os.environ["RUNNER_TEMP"])/"resolved.json").read_text())
+          root=next(p for p in data["packages"] if p["name"]=="google-ad-manager-mcp")
+          assert [d["kind"] for d in root["dependencies"] if d["name"]=="http"]==["dev"]
+          PY
+          sha256sum Cargo.lock
+          git diff -- Cargo.lock
+          cargo fmt --all
+          sha256sum tests/gcp_auth_grant_parity.rs
+          git diff -- tests/gcp_auth_grant_parity.rs
+          cargo metadata --locked --format-version 1 > /dev/null
+      - name: Run exact maintained DevSkim scanner
+        uses: microsoft/DevSkim-Action@4b5047945a44163b94642a1cecc0d93a3f428cc6
+      - name: Verify exact affected-path SARIF
+        run: |
+          python3 - <<'PY'
+          import json,pathlib
+          data=json.loads(pathlib.Path("devskim-results.sarif").read_text())
+          paths={"Cargo.toml","tests/gcp_auth_grant_parity.rs"}
+          rows=[]
+          for run in data["runs"]:
+              for result in run.get("results",[]):
+                  for loc in result.get("locations",[]):
+                      p=loc.get("physicalLocation",{})
+                      uri=p.get("artifactLocation",{}).get("uri","")
+                      if any(uri==path or uri.endswith("/"+path) for path in paths):
+                          rows.append((uri,p.get("region",{}).get("startLine"),result.get("ruleId"),result.get("level")))
+          print(json.dumps(rows,ensure_ascii=True))
+          assert not rows, "Affected source still has scanner findings"
+          PY
+      - name: Actual locked native library, stdio, schema and synthetic grant tests
+        run: |
+          cargo test --locked --lib --all-features
+          cargo test --locked --test stdio_smoke --all-features
+          cargo test --locked --test tool_schema_snapshot --all-features
+          cargo test --locked --test gcp_auth_grant_parity --all-features
+      - name: Actual locked release build and formatting
+        run: |
+          cargo build --locked --release --all-features
+          cargo fmt --all --check
+          cargo metadata --locked --format-version 1 > /dev/null
+          sha256sum Cargo.lock tests/gcp_auth_grant_parity.rs
