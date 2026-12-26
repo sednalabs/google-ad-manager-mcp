@@ -1,11 +1,12 @@
 //! Bounded, provider-attributed Change_History reads and operator-supplied
 //! field-level history inspection.
 
-use chrono::{DateTime, SecondsFormat, Utc};
 use roxmltree::{Document, Node};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::borrow::Cow;
+use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 
 use crate::AdManagerError;
 
@@ -70,8 +71,8 @@ pub struct ChangeHistoryFieldChange {
 
 #[derive(Debug, Clone)]
 pub(crate) struct ChangeHistoryWindow {
-    pub start_utc: DateTime<Utc>,
-    pub end_utc: DateTime<Utc>,
+    pub start_utc: OffsetDateTime,
+    pub end_utc: OffsetDateTime,
     pub entity_id: Option<String>,
     pub entity_types: Vec<String>,
     pub max_events: usize,
@@ -90,15 +91,15 @@ pub(crate) struct ChangeHistoryEvent {
 impl ChangeHistoryArgs {
     pub(crate) fn validate(self) -> Result<(String, ChangeHistoryWindow), AdManagerError> {
         let network_code = validate_digits("network_code", &self.network_code)?;
-        let start_utc = parse_rfc3339("start_time", &self.start_time)?;
-        let end_utc = parse_rfc3339("end_time", &self.end_time)?;
-        if start_utc.timestamp_subsec_nanos() != 0 || end_utc.timestamp_subsec_nanos() != 0 {
+        let (start_utc, start_subsecond) = parse_rfc3339("start_time", &self.start_time)?;
+        let (end_utc, end_subsecond) = parse_rfc3339("end_time", &self.end_time)?;
+        if start_subsecond || end_subsecond {
             return Err(AdManagerError::invalid(
                 "time_window",
                 "start_time and end_time must have whole-second precision",
             ));
         }
-        let window_seconds = end_utc.signed_duration_since(start_utc).num_seconds();
+        let window_seconds = (end_utc - start_utc).whole_seconds();
         if window_seconds <= 0 || window_seconds > CHANGE_HISTORY_MAX_WINDOW_SECONDS {
             return Err(AdManagerError::invalid(
                 "time_window",
@@ -150,16 +151,26 @@ impl ChangeHistoryArgs {
 }
 
 impl ChangeHistoryWindow {
+    // Keep the public response spelling used by Chrono's former to_rfc3339;
+    // provider query bounds intentionally use Z instead.
+    pub(crate) fn response_start_utc(&self) -> String {
+        format_utc_seconds_with_suffix(self.start_utc, "+00:00")
+    }
+
+    pub(crate) fn response_end_utc(&self) -> String {
+        format_utc_seconds_with_suffix(self.end_utc, "+00:00")
+    }
+
     /// Builds a fixed-schema PQL query; only validated scalar filters and an
     /// internal provider paging token can influence the statement.
     pub(crate) fn query(&self, before_id: Option<&str>, limit: usize) -> String {
         let mut clauses = vec![format!(
             "ChangeDateTime >= '{}'",
-            self.start_utc.to_rfc3339_opts(SecondsFormat::Secs, true)
+            format_utc_seconds(self.start_utc)
         )];
         clauses.push(format!(
             "ChangeDateTime <= '{}'",
-            self.end_utc.to_rfc3339_opts(SecondsFormat::Secs, true)
+            format_utc_seconds(self.end_utc)
         ));
         if let Some(entity_id) = &self.entity_id {
             clauses.push(format!("EntityId = {entity_id}"));
@@ -447,15 +458,67 @@ fn node_text_descendant(node: Node<'_, '_>, name: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-fn parse_rfc3339(field: &'static str, value: &str) -> Result<DateTime<Utc>, AdManagerError> {
-    DateTime::parse_from_rfc3339(value)
-        .map(|date| date.with_timezone(&Utc))
-        .map_err(|_| {
-            AdManagerError::invalid(
-                field,
-                "must be an RFC3339 timestamp with an explicit offset",
-            )
-        })
+fn parse_rfc3339(
+    field: &'static str,
+    value: &str,
+) -> Result<(OffsetDateTime, bool), AdManagerError> {
+    let invalid = || {
+        AdManagerError::invalid(
+            field,
+            "must be an RFC3339 timestamp with an explicit offset",
+        )
+    };
+    // Preserve the previous parser's exact accepted separator set. The time
+    // crate accepts arbitrary single-byte separators, which is broader.
+    if !value
+        .as_bytes()
+        .get(10)
+        .is_some_and(|separator| matches!(*separator, b'T' | b't' | b' '))
+    {
+        return Err(invalid());
+    }
+    let mut normalized = Cow::Borrowed(value);
+    // The previous parser accepts U+2212 only as the offset's minus sign.
+    // Normalize only in the offset/fraction suffix, leaving invalid dates invalid.
+    if let Some(index) = value.get(19..).and_then(|suffix| suffix.find('−')) {
+        let index = index + 19;
+        normalized
+            .to_mut()
+            .replace_range(index..index + '−'.len_utf8(), "-");
+    }
+    // Chrono represented any syntactically valid leap second with >=1e9
+    // nanoseconds. It then failed the existing whole-second window check,
+    // not the timestamp parse. Preserve that classification and never query it.
+    let leap_second = value.get(17..19) == Some("60");
+    if leap_second {
+        normalized.to_mut().replace_range(17..19, "59");
+    }
+    let date = OffsetDateTime::parse(&normalized, &Rfc3339).map_err(|_| invalid())?;
+    let has_subsecond = leap_second || date.nanosecond() != 0;
+    Ok((date.to_offset(UtcOffset::UTC), has_subsecond))
+}
+
+fn format_utc_seconds(value: OffsetDateTime) -> String {
+    format_utc_seconds_with_suffix(value, "Z")
+}
+
+fn format_utc_seconds_with_suffix(value: OffsetDateTime, suffix: &str) -> String {
+    let year = value.year();
+    // Input years are still four digits, but offset normalization can
+    // cross either endpoint. Keep the prior signed expanded UTC year format.
+    let year = if (0..=9999).contains(&year) {
+        format!("{year:04}")
+    } else {
+        format!("{year:+05}")
+    };
+    format!(
+        "{year}-{:02}-{:02}T{:02}:{:02}:{:02}{suffix}",
+        value.month() as u8,
+        value.day(),
+        value.hour(),
+        value.minute(),
+        value.second()
+    )
 }
 
 fn validate_digits(field: &'static str, value: &str) -> Result<String, AdManagerError> {
@@ -530,6 +593,88 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn change_history_time_migration_preserves_utc_and_precision_boundaries() {
+        for (input, expected) in [
+            ("2026-10-01T00:00:00+11:00", "2026-09-30T13:00:00Z"),
+            ("2026-10-01 00:00:00−05:00", "2026-10-01T05:00:00Z"),
+            ("2026-10-01t00:00:00z", "2026-10-01T00:00:00Z"),
+            ("2026-10-01T00:00:00-00:00", "2026-10-01T00:00:00Z"),
+            ("2026-10-01T00:00:00.0000000001Z", "2026-10-01T00:00:00Z"),
+            ("0000-01-01T00:30:00+01:00", "-0001-12-31T23:30:00Z"),
+            ("9999-12-31T23:30:00-01:00", "+10000-01-01T00:30:00Z"),
+        ] {
+            let (time, subsecond) =
+                super::parse_rfc3339("start_time", input).expect("accepted prior timestamp");
+            assert!(!subsecond, "{input}");
+            assert_eq!(super::format_utc_seconds(time), expected, "{input}");
+            assert_eq!(
+                super::format_utc_seconds_with_suffix(time, "+00:00"),
+                expected.strip_suffix('Z').unwrap().to_string() + "+00:00",
+                "{input}"
+            );
+        }
+
+        for input in [
+            "2026-10-01T00:00:00.000000001Z",
+            "2026-10-01T00:00:60Z",
+            "2026-10-01T01:23:60.123Z",
+        ] {
+            let (_, subsecond) =
+                super::parse_rfc3339("start_time", input).expect("valid parsed timestamp");
+            assert!(subsecond, "{input}");
+        }
+
+        for input in [
+            "2026-10-01_00:00:00Z",
+            "2026-10-01T00:00:00",
+            "2026-10-01T00:00:00+24:00",
+            "2026-10-01T00:00:00+01:60",
+            "2026-02-30T00:00:60Z",
+            "2026−10-01T00:00:00Z",
+            "2026-10-01T00:00:00.Z",
+        ] {
+            let error = super::parse_rfc3339("start_time", input).expect_err("invalid timestamp");
+            assert_eq!(
+                error.to_string(),
+                "invalid start_time: must be an RFC3339 timestamp with an explicit offset",
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn change_history_time_window_keeps_existing_error_class_and_limit() {
+        let validate = |start: &str, end: &str| {
+            ChangeHistoryArgs {
+                network_code: "1234567".into(),
+                start_time: start.into(),
+                end_time: end.into(),
+                entity_id: None,
+                entity_types: vec![],
+                max_events: None,
+            }
+            .validate()
+        };
+        assert!(validate("2026-01-01T00:00:00Z", "2026-04-04T00:00:00Z").is_ok());
+        for (start, end) in [
+            ("2026-01-01T00:00:00Z", "2026-04-04T00:00:01Z"),
+            ("2026-01-01T00:00:00Z", "2026-01-01T01:00:00+01:00"),
+        ] {
+            let error = validate(start, end).expect_err("out-of-range window");
+            assert_eq!(
+                error.to_string(),
+                "invalid time_window: end_time must be after start_time and the window may not exceed 93 days"
+            );
+        }
+        let error = validate("2026-01-01T00:00:60Z", "2026-01-01T00:01:01Z")
+            .expect_err("leap second is not whole-second precision");
+        assert_eq!(
+            error.to_string(),
+            "invalid time_window: start_time and end_time must have whole-second precision"
+        );
+    }
+
+    #[test]
     fn bounded_change_history_query_keeps_provider_cursor_internal() {
         let (_, window) = ChangeHistoryArgs {
             network_code: "1234567".into(),
@@ -541,6 +686,8 @@ mod tests {
         }
         .validate()
         .expect("valid history window");
+        assert_eq!(window.response_start_utc(), "2026-09-30T13:00:00+00:00");
+        assert_eq!(window.response_end_utc(), "2026-10-01T13:00:00+00:00");
         let query = window.query(Some("cursor_1"), 50);
         assert!(query.contains("ChangeDateTime >= '2026-09-30T13:00:00Z'"));
         assert!(query.contains("EntityId = 9876"));
