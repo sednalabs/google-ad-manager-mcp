@@ -1,0 +1,78 @@
+name: Narrow Toolkit SDK pin qualification
+
+on:
+  push:
+    branches:
+      - dot/gam-toolkit-sdk-qualification
+
+permissions:
+  contents: read
+
+jobs:
+  qualify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout exact source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
+        with:
+          components: rustfmt
+      - name: Cache cargo artifacts
+        uses: swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16
+        with:
+          shared-key: rust-baseline-${{ runner.os }}-workspace
+          workspaces: |
+            . -> target
+          cache-on-failure: "true"
+          cache-all-crates: "true"
+          cache-workspace-crates: "true"
+      - name: Resolve exact maintained Toolkit and SDK pins
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo 'e577ae9a975bf63328d9c61ef0fe3d243062e028caf0e74685c710c20f14cedb  Cargo.lock' | sha256sum -c
+          cp Cargo.lock "$RUNNER_TEMP/original.lock"
+          cargo metadata --format-version 1 > "$RUNNER_TEMP/resolved.json"
+          python3 - <<'PY'
+          import json, os, pathlib, tomllib
+          root=pathlib.Path(os.environ["RUNNER_TEMP"])
+          old=tomllib.loads((root/"original.lock").read_text())
+          new=tomllib.loads(pathlib.Path("Cargo.lock").read_text())
+          def idx(doc):
+              return {(p["name"],p["version"],p.get("source","")):p for p in doc["package"]}
+          oi,ni=idx(old),idx(new)
+          print("REMOVED",sorted(set(oi)-set(ni)))
+          print("ADDED",sorted(set(ni)-set(oi)))
+          print("COMMON_CHANGED", sorted(k for k in set(oi)&set(ni) if oi[k]!=ni[k]))
+          data=json.loads((root/"resolved.json").read_text())
+          packages={p["id"]:p for p in data["packages"]}
+          for family,rev in (("mcp-toolkit-","06ec92cf36d2ea102eab742e43a039f1850f6d0a"),):
+              selected=[p for p in packages.values() if p["name"].startswith(family)]
+              assert selected and all(p["source"] and p["source"].endswith("#"+rev) for p in selected)
+          for name,version,rev in (("rmcp","3.17.0","8e189709e96ebb8ff99b6ae776060aad98166b99"),("rmcp-macros","3.17.0","8e189709e96ebb8ff99b6ae776060aad98166b99"),("oauth2",None,"574a0eb774579d10a961aac93f1f8e88001923f5")):
+              selected=[p for p in packages.values() if p["name"]==name]
+              assert len(selected)==1 and (version is None or selected[0]["version"]==version) and selected[0]["source"].endswith("#"+rev), name
+          for target in ("chrono","arrow","gcp_auth"):
+              ids={p["id"] for p in packages.values() if p["name"]==target or p["name"].startswith(target+"-")}
+              print("REMAINING",target,sorted((packages[i]["name"],packages[i]["version"]) for i in ids))
+              print("PARENTS",target,sorted({(packages[n["id"]]["name"],packages[n["id"]]["version"]) for n in data["resolve"]["nodes"] if ids.intersection(n["dependencies"])}))
+          PY
+          sha256sum Cargo.lock
+          git diff -- Cargo.lock
+          python3 scripts/rmcp_macro_runtime_pin_check.py
+          cargo metadata --locked --format-version 1 > /dev/null
+      - name: Actual locked native library and integration checks
+        run: |
+          cargo test --locked --lib --all-features
+          cargo test --locked --test stdio_smoke --all-features
+          cargo test --locked --test tool_schema_snapshot --all-features
+      - name: Verify exact unchanged lock and formatting
+        run: |
+          cargo fmt --all --check
+          cargo metadata --locked --format-version 1 > /dev/null
+          sha256sum Cargo.lock
