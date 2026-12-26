@@ -58,8 +58,15 @@ jobs:
           print("REMOVED",sorted(removed))
           print("ADDED",sorted(added))
           print("COMMON_CHANGED",sorted(k for k in set(oi)&set(ni) if oi[k]!=ni[k]))
-          allowed={"gcp_auth","pin-project","pin-project-internal","tracing-futures","jiff-tzdb","jiff-tzdb-platform","time","time-macros"}
-          assert {k[0] for k in removed|added}<=allowed, "Unexpected registry closure drift"
+          expected_removed={("android_system_properties","0.1.5"),("chrono","0.4.45"),("gcp_auth","0.12.7"),("iana-time-zone","0.1.65"),("iana-time-zone-haiku","0.1.2"),("pin-project","1.1.13"),("pin-project-internal","1.1.13"),("tracing-futures","0.2.5"),("windows-core","0.62.2"),("windows-implement","0.60.2"),("windows-interface","0.59.3"),("windows-result","0.4.1"),("windows-strings","0.5.1")}
+          expected_added={("gcp_auth","0.13.1"),("jiff-tzdb","1.0.0"),("jiff-tzdb-platform","1.0.0")}
+          assert {(k[0],k[1]) for k in removed}==expected_removed, "Unexpected removed closure"
+          assert {(k[0],k[1]) for k in added}==expected_added, "Unexpected added closure"
+          assert all(k[2]=="registry+https://github.com/rust-lang/crates.io-index" for k in removed|added)
+          changed={k for k in set(oi)&set(ni) if oi[k]!=ni[k]}
+          assert {(k[0],k[1]) for k in changed}=={("jiff","1.1.1")}
+          for k in changed:
+              assert {a:b for a,b in oi[k].items() if a!="dependencies"}=={a:b for a,b in ni[k].items() if a!="dependencies"}
           data=json.loads((root/"resolved.json").read_text())
           packages={p["id"]:p for p in data["packages"]}
           assert not [p for p in packages.values() if p["name"]=="chrono" or p["name"]=="arrow" or p["name"].startswith("arrow-")]
