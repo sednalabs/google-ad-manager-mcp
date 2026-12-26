@@ -1,0 +1,56 @@
+name: Native direct timestamp dependency qualification
+
+on:
+  push:
+    branches:
+      - dot/chrono-direct-native-qualification
+
+permissions:
+  contents: read
+
+jobs:
+  qualify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout exact source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
+        with:
+          components: rustfmt
+      - name: Resolve using existing lock and enforce direct-edge-only change
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp Cargo.lock "$RUNNER_TEMP/original.lock"
+          cargo metadata --format-version 1 > "$RUNNER_TEMP/metadata.json"
+          python3 - <<'PY'
+          import os, pathlib, tomllib
+          old = tomllib.loads((pathlib.Path(os.environ["RUNNER_TEMP"]) / "original.lock").read_text())
+          new = tomllib.loads(pathlib.Path("Cargo.lock").read_text())
+          root, = [p for p in old["package"] if p["name"] == "google-ad-manager-mcp"]
+          assert "chrono" in root["dependencies"] and "time" not in root["dependencies"]
+          root["dependencies"].remove("chrono")
+          root["dependencies"].append("time")
+          root["dependencies"].sort()
+          assert old == new, "Unexpected dependency graph change"
+          print("Exact direct-edge-only Cargo resolver result; transitive Chrono remains.")
+          PY
+          sha256sum Cargo.lock
+          git diff -- Cargo.lock
+          cargo fmt --all
+          sha256sum src/change_history.rs
+          git diff -- src/change_history.rs
+      - name: Actual locked targeted tests
+        run: cargo test --locked --lib --all-features change_history
+      - name: Actual locked full library tests
+        run: cargo test --locked --lib --all-features
+      - name: Verify lock and formatting after tests
+        run: |
+          cargo fmt --all --check
+          cargo metadata --locked --format-version 1 > /dev/null
+          sha256sum Cargo.lock src/change_history.rs
