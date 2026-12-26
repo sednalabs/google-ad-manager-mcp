@@ -1,0 +1,175 @@
+name: Exact version-aligned CodeQL findings
+
+on:
+  push:
+    branches:
+      - dot/gam-codeql-version-aligned-diagnostics
+
+permissions:
+  contents: read
+
+jobs:
+  analyze:
+    name: Analyze (${{ matrix.language }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      actions: read
+      contents: read
+      packages: read
+      # Read-only diagnostic: no security-events permission.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - language: actions
+            build-mode: none
+            config_file: ./.codeql-runtime/codeql-actions.yml
+          - language: rust
+            build-mode: none
+            config_file: ./.github/codeql/codeql-rust.yml
+
+    steps:
+      - name: Checkout repository
+        # actions/checkout v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Install Rust toolchain for CodeQL
+        if: ${{ matrix.language == 'rust' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import subprocess
+          import tomllib
+          from pathlib import Path
+
+          toolchains = {}
+          for path in sorted(Path(".").glob("**/rust-toolchain*")):
+              text = path.read_text(encoding="utf-8").strip()
+              if text.startswith("["):
+                  data = tomllib.loads(text)
+                  toolchain = data["toolchain"]
+                  channel = toolchain["channel"]
+                  components = set(toolchain.get("components", []))
+              else:
+                  channel = text
+                  components = set()
+              components.add("rust-src")
+              toolchains.setdefault(channel, set()).update(components)
+
+          if not toolchains:
+              toolchains["stable"] = {"rust-src"}
+
+          for channel, components in sorted(toolchains.items()):
+              command = [
+                  "rustup",
+                  "toolchain",
+                  "install",
+                  channel,
+                  "--profile",
+                  "minimal",
+                  "--no-self-update",
+              ]
+              for component in sorted(components):
+                  command.extend(["--component", component])
+              subprocess.run(command, check=True)
+          PY
+
+      - name: Restore Rust dependency cache for CodeQL
+        if: ${{ matrix.language == 'rust' }}
+        id: cache_codeql_rust_cargo_home_restore
+        # actions/cache v5
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: codeql-rust-cargo-home-v1-${{ runner.os }}-${{ hashFiles('**/Cargo.toml', '**/Cargo.lock', '**/rust-toolchain*') }}
+          restore-keys: |
+            codeql-rust-cargo-home-v1-${{ runner.os }}-
+
+      - name: Prefetch Rust dependencies for CodeQL
+        if: ${{ matrix.language == 'rust' }}
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo fetch --manifest-path Cargo.toml
+
+      - name: Prepare Actions CodeQL query pack config
+        if: ${{ matrix.language == 'actions' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p .codeql-runtime
+          pack_path="./.github/codeql/actions-workflow-security"
+
+          {
+            echo "name: google-ad-manager-mcp-codeql-actions-runtime"
+            echo
+            echo "queries:"
+            echo "  - uses: security-and-quality"
+            echo "  - uses: ${pack_path}"
+            echo
+            echo "threat-models: [local]"
+          } > .codeql-runtime/codeql-actions.yml
+
+      - name: Initialize CodeQL
+        # github/codeql-action v4
+        uses: github/codeql-action/init@cdf488f595d80d6e07e03d4674febd5ab45fa938
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.build-mode }}
+          config-file: ${{ matrix.config_file }}
+          dependency-caching: restore
+          tools: https://github.com/github/codeql-action/releases/download/codeql-bundle-v2.27.7/codeql-bundle-linux64.tar.zst
+
+      - name: Perform CodeQL analysis
+        # github/codeql-action v4
+        uses: github/codeql-action/analyze@cdf488f595d80d6e07e03d4674febd5ab45fa938
+        with:
+          category: "/language:${{ matrix.language }}"
+          output: ${{ runner.temp }}/gam-exact-codeql-results
+          upload: never
+          upload-database: false
+
+
+      - name: Report bounded complete SARIF rule and location evidence
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json,os,pathlib
+          root=pathlib.Path(os.environ["RUNNER_TEMP"])/"gam-exact-codeql-results"
+          files=sorted(root.glob("*.sarif"))
+          assert files and len(files)<=4
+          rows=[]
+          def location(loc):
+              p=loc.get("physicalLocation",{})
+              return [p.get("artifactLocation",{}).get("uri",""),p.get("region",{}).get("startLine")]
+          for f in files:
+              assert f.stat().st_size<=128_000_000
+              data=json.loads(f.read_text())
+              for run in data["runs"]:
+                  rules={}
+                  for comp in [run["tool"]["driver"],*run["tool"].get("extensions",[])]:
+                      rules.update({r["id"]:r for r in comp.get("rules",[])})
+                  for result in run.get("results",[]):
+                      rule=result.get("ruleId","")
+                      info=rules.get(rule,{})
+                      locs=[location(loc) for loc in result.get("locations",[])]
+                      flows=[]
+                      for cf in result.get("codeFlows",[]):
+                          for tf in cf.get("threadFlows",[]):
+                              trace=[location(p.get("location",{})) for p in tf.get("locations",[])]
+                              flows.append({"location_count":len(trace),"first":trace[:4],"last":trace[-4:]})
+                      rows.append({"rule":rule,"level":result.get("level"),"kind":result.get("kind"),"rule_name":info.get("name"),"severity":info.get("properties",{}).get("security-severity"),"locations":locs,"flows":flows})
+          assert len(rows)<=300,"Unexpectedly large result; no unbounded diagnostic"
+          print(json.dumps(rows,ensure_ascii=True))
+          PY
