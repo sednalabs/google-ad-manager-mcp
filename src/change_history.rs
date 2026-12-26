@@ -1,12 +1,12 @@
 //! Bounded, provider-attributed Change_History reads and operator-supplied
 //! field-level history inspection.
 
-use std::borrow::Cow;
-use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 use roxmltree::{Document, Node};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::borrow::Cow;
+use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 
 use crate::AdManagerError;
 
@@ -151,6 +151,16 @@ impl ChangeHistoryArgs {
 }
 
 impl ChangeHistoryWindow {
+    // Keep the public response spelling used by Chrono's former to_rfc3339;
+    // provider query bounds intentionally use Z instead.
+    pub(crate) fn response_start_utc(&self) -> String {
+        format_utc_seconds_with_suffix(self.start_utc, "+00:00")
+    }
+
+    pub(crate) fn response_end_utc(&self) -> String {
+        format_utc_seconds_with_suffix(self.end_utc, "+00:00")
+    }
+
     /// Builds a fixed-schema PQL query; only validated scalar filters and an
     /// internal provider paging token can influence the statement.
     pub(crate) fn query(&self, before_id: Option<&str>, limit: usize) -> String {
@@ -453,7 +463,10 @@ fn parse_rfc3339(
     value: &str,
 ) -> Result<(OffsetDateTime, bool), AdManagerError> {
     let invalid = || {
-        AdManagerError::invalid(field, "must be an RFC3339 timestamp with an explicit offset")
+        AdManagerError::invalid(
+            field,
+            "must be an RFC3339 timestamp with an explicit offset",
+        )
     };
     // Preserve the previous parser's exact accepted separator set. The time
     // crate accepts arbitrary single-byte separators, which is broader.
@@ -486,6 +499,10 @@ fn parse_rfc3339(
 }
 
 fn format_utc_seconds(value: OffsetDateTime) -> String {
+    format_utc_seconds_with_suffix(value, "Z")
+}
+
+fn format_utc_seconds_with_suffix(value: OffsetDateTime, suffix: &str) -> String {
     let year = value.year();
     // Input years are still four digits, but offset normalization can
     // cross either endpoint. Keep the prior signed expanded UTC year format.
@@ -495,7 +512,7 @@ fn format_utc_seconds(value: OffsetDateTime) -> String {
         format!("{year:+05}")
     };
     format!(
-        "{year}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        "{year}-{:02}-{:02}T{:02}:{:02}:{:02}{suffix}",
         value.month() as u8,
         value.day(),
         value.hour(),
@@ -590,6 +607,11 @@ mod tests {
                 super::parse_rfc3339("start_time", input).expect("accepted prior timestamp");
             assert!(!subsecond, "{input}");
             assert_eq!(super::format_utc_seconds(time), expected, "{input}");
+            assert_eq!(
+                super::format_utc_seconds_with_suffix(time, "+00:00"),
+                expected.strip_suffix('Z').unwrap().to_string() + "+00:00",
+                "{input}"
+            );
         }
 
         for input in [
@@ -664,6 +686,8 @@ mod tests {
         }
         .validate()
         .expect("valid history window");
+        assert_eq!(window.response_start_utc(), "2026-09-30T13:00:00+00:00");
+        assert_eq!(window.response_end_utc(), "2026-10-01T13:00:00+00:00");
         let query = window.query(Some("cursor_1"), 50);
         assert!(query.contains("ChangeDateTime >= '2026-09-30T13:00:00Z'"));
         assert!(query.contains("EntityId = 9876"));
