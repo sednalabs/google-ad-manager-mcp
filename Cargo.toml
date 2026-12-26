@@ -12,7 +12,7 @@ readme = "README.md"
 [dependencies]
 anyhow = "1.0.102"
 clap = { version = "4.5.60", features = ["derive", "env"] }
-gcp_auth = "0.12.6"
+gcp_auth = { version = "=0.13.1", default-features = false, features = ["ring"] }
 mcp-toolkit-server = { version = "0.1.0", git = "https://github.com/sednalabs/mcp-toolkit-rs", rev = "06ec92cf36d2ea102eab742e43a039f1850f6d0a", package = "mcp-toolkit-server", features = ["stdio"] } # DevSkim: ignore DS173237 because this immutable public commit ID is source identity, not a credential.
 mcp-toolkit-auth = { version = "0.1.0", git = "https://github.com/sednalabs/mcp-toolkit-rs", rev = "06ec92cf36d2ea102eab742e43a039f1850f6d0a", package = "mcp-toolkit-auth" } # DevSkim: ignore DS173237 because this immutable public commit ID is source identity, not a credential.
 mcp-toolkit-core = { version = "0.1.0", git = "https://github.com/sednalabs/mcp-toolkit-rs", rev = "06ec92cf36d2ea102eab742e43a039f1850f6d0a", package = "mcp-toolkit-core" } # DevSkim: ignore DS173237 because this immutable public commit ID is source identity, not a credential.
