@@ -1,4 +1,4 @@
-name: Native direct timestamp dependency qualification
+name: Native direct timestamp and GCP grant parity qualification
 
 on:
   push:
@@ -31,21 +31,84 @@ jobs:
           cache-on-failure: "true"
           cache-all-crates: "true"
           cache-workspace-crates: "true"
-      - name: Verify actual resolved lock and formatter
+      - name: Exact same synthetic grant fixture on existing 0.12.7
         shell: bash
         run: |
           set -euo pipefail
           echo '7c603aeb1a5a59bf759b308ab02d11ddfb2796181f7ea89bf6950b6cde459485  Cargo.lock' | sha256sum -c
-          cargo metadata --locked --format-version 1 > /dev/null
+          cp Cargo.toml "$RUNNER_TEMP/new-manifest.toml"
+          cp Cargo.lock "$RUNNER_TEMP/old-lock.toml"
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path("Cargo.toml");s=p.read_text()
+          old='gcp_auth = { version = "=0.13.1", default-features = false, features = ["ring"] }'
+          assert s.count(old)==1
+          p.write_text(s.replace(old,'gcp_auth = "0.12.6"'))
+          PY
           cargo fmt --all
-          sha256sum Cargo.lock src/change_history.rs src/tools.rs
-          git diff -- src/change_history.rs src/tools.rs
-      - name: Actual locked targeted tests
-        run: cargo test --locked --lib --all-features change_history
+          sha256sum tests/gcp_auth_grant_parity.rs
+          git diff -- tests/gcp_auth_grant_parity.rs
+          cargo test --locked --test gcp_auth_grant_parity service_account_grant_expiry_scope_and_identity_parity
+      - name: Resolve maintained 0.13.1 with bounded dependency delta
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp "$RUNNER_TEMP/new-manifest.toml" Cargo.toml
+          cargo metadata --format-version 1 > "$RUNNER_TEMP/new-metadata.json"
+          python3 - <<'PY'
+          import os, pathlib, tomllib
+          old=tomllib.loads((pathlib.Path(os.environ["RUNNER_TEMP"])/"old-lock.toml").read_text())
+          new=tomllib.loads(pathlib.Path("Cargo.lock").read_text())
+          def index(lock):
+              return {(p["name"],p["version"],p.get("source","")):p for p in lock["package"]}
+          def refs(pkg, rows):
+              result=set()
+              for dep in pkg.get("dependencies",[]):
+                  parts=dep.split(" ",2)
+                  cand=[k for k in rows if k[0]==parts[0] and (len(parts)<2 or k[1]==parts[1]) and (len(parts)<3 or k[2]==parts[2].removeprefix("(").removesuffix(")"))]
+                  assert len(cand)==1, "Ambiguous package in Cargo lock"
+                  result.add(cand[0])
+              return result
+          def closure(start, rows):
+              reached=set(); stack=[start]
+              while stack:
+                  k=stack.pop()
+                  if k in reached: continue
+                  reached.add(k);stack.extend(refs(rows[k],rows)-reached)
+              return reached
+          oi,ni=index(old),index(new)
+          og,=[k for k in oi if k[0]=="gcp_auth"]
+          ng,=[k for k in ni if k[0]=="gcp_auth"]
+          assert og[1]=="0.12.7" and ng[1]=="0.13.1"
+          assert ni[ng]["checksum"]=="18f9bcf606e12e33b5579de69ea3703e2e1a5bbadea0efa7b7f168337fd08b66"
+          assert "registry+" in ng[2]
+          assert "jiff" in {k[0] for k in refs(ni[ng],ni)} and "chrono" not in {k[0] for k in refs(ni[ng],ni)}
+          oc,nc=closure(og,oi),closure(ng,ni)
+          removed=set(oi)-set(ni); added=set(ni)-set(oi)
+          assert removed<=oc and added<=nc, "Unrelated package additions/removals"
+          for k in set(oi)&set(ni):
+              op,np=oi[k],ni[k]
+              assert {k0:v for k0,v in op.items() if k0!="dependencies"}=={k0:v for k0,v in np.items() if k0!="dependencies"}, "Unrelated package metadata drift"
+              old_refs,new_refs=refs(op,oi),refs(np,ni)
+              if og in old_refs:
+                  old_refs=(old_refs-{og})|{ng}
+              if old_refs!=new_refs:
+                  assert (k in oc or k in nc) and (old_refs-new_refs)<=oc and (new_refs-old_refs)<=nc, "Unrelated dependency change"
+          print("Native resolver removed:", sorted((k[0],k[1]) for k in removed))
+          print("Native resolver added:", sorted((k[0],k[1]) for k in added))
+          print("Maintained GCP dependency closure changed; other direct root dependencies retained.")
+          PY
+          cargo tree --locked -e features -i gcp_auth > "$RUNNER_TEMP/gcp-auth-features.txt"
+          grep -F 'gcp_auth feature "ring"' "$RUNNER_TEMP/gcp-auth-features.txt"
+          if grep -F 'gcp_auth feature "aws-lc-rs"' "$RUNNER_TEMP/gcp-auth-features.txt"; then exit 1; fi
+          sha256sum Cargo.lock tests/gcp_auth_grant_parity.rs
+          git diff -- Cargo.lock
+      - name: Actual locked same grant fixture on maintained version
+        run: cargo test --locked --test gcp_auth_grant_parity service_account_grant_expiry_scope_and_identity_parity
       - name: Actual locked full library tests
         run: cargo test --locked --lib --all-features
-      - name: Verify unchanged lock and formatting
+      - name: Verify lock and formatter
         run: |
           cargo fmt --all --check
           cargo metadata --locked --format-version 1 > /dev/null
-          sha256sum Cargo.lock src/change_history.rs src/tools.rs
+          sha256sum Cargo.lock tests/gcp_auth_grant_parity.rs
