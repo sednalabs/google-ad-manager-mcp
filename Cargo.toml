@@ -32,6 +32,7 @@ tracing-subscriber = { version = "0.3.22", features = ["env-filter", "fmt"] }
 
 [dev-dependencies]
 http = "1"
+tempfile = "3"
 mcp-toolkit-testing = { version = "0.1.0", git = "https://github.com/sednalabs/mcp-toolkit-rs", rev = "06ec92cf36d2ea102eab742e43a039f1850f6d0a", package = "mcp-toolkit-testing" } # DevSkim: ignore DS173237 because this immutable public commit ID is source identity, not a credential.
 
 [patch.crates-io]
