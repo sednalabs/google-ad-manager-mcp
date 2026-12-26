@@ -1,0 +1,87 @@
+name: Read-only exact Actions CodeQL diagnostics
+
+on:
+  push:
+    branches:
+      - dot/gam-codeql-actions-finding-diagnostics
+
+permissions:
+  contents: read
+  actions: read
+  packages: read
+
+jobs:
+  diagnose:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout exact source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Prepare Actions CodeQL query pack config
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p .codeql-runtime
+          pack_path="./.github/codeql/actions-workflow-security"
+
+          {
+            echo "name: google-ad-manager-mcp-codeql-actions-runtime"
+            echo
+            echo "queries:"
+            echo "  - uses: security-and-quality"
+            echo "  - uses: ${pack_path}"
+            echo
+            echo "threat-models: [local]"
+          } > .codeql-runtime/codeql-actions.yml
+
+
+      - name: Initialize exact maintained Actions CodeQL configuration
+        uses: github/codeql-action/init@cdf488f595d80d6e07e03d4674febd5ab45fa938
+        with:
+          languages: actions
+          build-mode: none
+          config-file: ./.codeql-runtime/codeql-actions.yml
+          dependency-caching: restore
+
+      - name: Analyze exact pinned Actions queries without uploading alerts
+        uses: github/codeql-action/analyze@cdf488f595d80d6e07e03d4674febd5ab45fa938
+        with:
+          category: "/language:actions"
+          output: ${{ runner.temp }}/gam-codeql-actions-results
+          upload: never
+          upload-database: false
+
+      - name: Report bounded SARIF rule and workflow locations
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json,os,pathlib
+          root=pathlib.Path(os.environ["RUNNER_TEMP"])/"gam-codeql-actions-results"
+          files=sorted(root.glob("*.sarif"))
+          assert files and len(files)<=4
+          rows=[]
+          for f in files:
+              assert f.stat().st_size<=128_000_000
+              data=json.loads(f.read_text())
+              for run in data["runs"]:
+                  rules={}
+                  for comp in [run["tool"]["driver"],*run["tool"].get("extensions",[])]:
+                      rules.update({r["id"]:r for r in comp.get("rules",[])})
+                  for result in run.get("results",[]):
+                      rule=result.get("ruleId","")
+                      info=rules.get(rule,{})
+                      for loc in result.get("locations",[]):
+                          p=loc.get("physicalLocation",{})
+                          uri=p.get("artifactLocation",{}).get("uri","")
+                          if ".github/" not in uri:
+                              continue
+                          rows.append((uri,p.get("region",{}).get("startLine"),rule,result.get("level"),info.get("name"),info.get("properties",{}).get("security-severity")))
+          assert len(rows)<=300
+          print(json.dumps(sorted(rows,key=lambda row:(row[0],row[1] or 0,row[2])),ensure_ascii=True))
+          PY
