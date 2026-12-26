@@ -228,6 +228,19 @@ The server never returns raw access tokens, refresh tokens, private keys, or
 complete credential files. See the [security model](docs/SECURITY_MODEL.md)
 before enabling live writes or placing the server in an unattended environment.
 
+## Local execution and write authority
+
+The [stdio process](src/main.rs) runs with local provider credentials.
+Keep the account, network, report jobs and scratch data in the intended
+operator context. Check the release table before relying on the
+[tools in source](src/tools.rs). The read-only release and the guarded
+write candidate have different contracts.
+
+Use a fixture network to verify a read. For builds with write support,
+preview a change, then alter the target or payload and verify that the
+previous approval cannot authorize it. Never use a live mutation as a
+smoke test. Return to a known read-only build if approval checks regress.
+
 ## Configuration by version
 
 | Setting | `v0.1.0` | `v0.1.1` candidate | Purpose |
